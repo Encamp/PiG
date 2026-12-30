@@ -7,6 +7,7 @@ import (
 
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,12 +21,29 @@ import (
 //
 // An HTTP/2 stream, a caller-supplied HTTP client and every non-200 response reach the SDK unchanged: their reads cannot report buffered state, which the executor treats as always pending.
 type bedrockBodyTap struct {
-	inner bedrockHTTPClient
+	inner      bedrockHTTPClient
+	failStream func(any)
 
 	mu            sync.Mutex
 	owner         *ai.BodyReadOwner
 	observed      *ai.ObservedResponseBody
 	errorResponse *bedrockErrorResponse
+}
+
+func newBedrockBodyTap(builder *ai.AssistantStreamBuilder, abort context.CancelFunc) *bedrockBodyTap {
+	// Close may run concurrently with the response parser. Capture only
+	// immutable identity here. The parser alone owns the partial content.
+	stream, partial := builder.Stream(), builder.Partial()
+	provider, model, timestamp := partial.Provider, partial.Model, partial.Timestamp
+	return &bedrockBodyTap{failStream: func(fault any) {
+		// Publish the fault before cancellation can wake a blocked SDK call.
+		defer abort()
+		_ = stream.Push(ai.ErrorEvent{Reason: ai.StopReasonError, Error: &ai.AssistantMessage{
+			API: ai.APIBedrockConverseStream, Provider: provider, Model: model, Timestamp: timestamp,
+			Content: []ai.AssistantContentBlock{}, StopReason: ai.StopReasonError,
+			ErrorMessage: fmt.Sprintf("provider %s goroutine panicked: %v", provider, fault),
+		}})
+	}}
 }
 
 type bedrockHTTPClient interface {
@@ -43,7 +61,7 @@ func (tap *bedrockBodyTap) Do(request *http.Request) (*http.Response, error) {
 	var wroteOnce sync.Once
 	if request.Body != nil && request.Body != http.NoBody {
 		// smithy-go's ClientHandler closes the request body as soon as Do returns (transport/http/client.go:112-117). A response that arrives before the transport finished writing would then fail the write, and the transport closes the connection for a failed write, ending the stream. Closing after the write completes keeps the transport's own contract.
-		request.Body = &bedrockRequestBody{ReadCloser: request.Body, wrote: wrote, done: request.Context().Done()}
+		request.Body = &bedrockRequestBody{ReadCloser: request.Body, wrote: wrote, done: request.Context().Done(), failStream: tap.failStream}
 	}
 	trace := &httptrace.ClientTrace{
 		WroteRequest: func(httptrace.WroteRequestInfo) { wroteOnce.Do(func() { close(wrote) }) },
@@ -125,9 +143,10 @@ func bedrockObservedDial(dial func(context.Context, string, string) (net.Conn, e
 // bedrockRequestBody defers Close until the transport has finished writing the request or the request is canceled.
 type bedrockRequestBody struct {
 	io.ReadCloser
-	wrote <-chan struct{}
-	done  <-chan struct{}
-	once  sync.Once
+	wrote      <-chan struct{}
+	done       <-chan struct{}
+	once       sync.Once
+	failStream func(any)
 }
 
 func (body *bedrockRequestBody) Close() error {
@@ -137,6 +156,7 @@ func (body *bedrockRequestBody) Close() error {
 	default:
 	}
 	go func() {
+		defer recoverStream(body.failStream)
 		select {
 		case <-body.wrote:
 		case <-body.done:
@@ -144,6 +164,12 @@ func (body *bedrockRequestBody) Close() error {
 		_ = body.closeOnce()
 	}()
 	return nil
+}
+
+func recoverStream(fail func(any)) {
+	if fault := recover(); fault != nil && fail != nil {
+		fail(fault)
+	}
 }
 
 func (body *bedrockRequestBody) closeOnce() error {

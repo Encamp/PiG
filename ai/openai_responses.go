@@ -1969,13 +1969,18 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 		return openAIRequestError(ctx, err, "openai-responses: request")
 	}
 	closeBody := sync.OnceFunc(func() {
-		_ = resp.Body.Close()
 		if releaseRequest != nil {
-			releaseRequest()
+			defer releaseRequest()
 		}
+		_ = resp.Body.Close()
 	})
 	defer closeBody()
 	_, builder.managed = resp.Body.(*observedResponseBody)
+	// An injected Fetch may ignore its context even when we wrap its body for observation.
+	if ctx.Done() != nil && (!builder.managed || opts.Fetch != nil) {
+		stopAbort := context.AfterFunc(ctx, func() { closeBodyOnCancel(closeBody) })
+		defer stopAbort()
+	}
 	// Codex SSE always runs as an executor turn: a body without a readiness owner is treated as always pending.
 	builder.managed = builder.managed || p.cfg.Codex
 	return builder.responseTurn(func() error {
@@ -2012,10 +2017,6 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 			}
 		}
 		if p.cfg.Codex {
-			if _, observed := resp.Body.(*observedResponseBody); !observed {
-				stopAbort := context.AfterFunc(ctx, closeBody)
-				defer stopAbort()
-			}
 			// fetch() resolves and `await options?.onResponse?.()` returns before start (openai-codex-responses.ts:400-414,471-473).
 			for range codexFetchResolutionTicks + 1 {
 				suspendContinuation(builder.turn)
@@ -2026,13 +2027,10 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 			p.parseResponses(ctx, newCodexSSEDecoder(ctx, reader, builder), builder, grammarProps)
 			return nil
 		}
-		if !builder.managed {
-			stopAbort := context.AfterFunc(ctx, closeBody)
-			defer stopAbort()
-		}
 		bodyReader := io.Reader(resp.Body)
 		if observed, ok := resp.Body.(*observedResponseBody); ok {
 			native := newNativeBodyIterator(ctx, observed, builder.turn, builder.abort)
+			native.readiness.release = closeBody
 			defer func() { _ = native.Close() }()
 			bodyReader = native
 		}

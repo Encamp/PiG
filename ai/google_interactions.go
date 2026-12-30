@@ -191,7 +191,10 @@ func (p *googleInteractionsProvider) Stream(ctx context.Context, transcript Tran
 	}
 
 	go func() {
-		defer eventStream.End()
+		defer recoverStream(model.ProviderMeta.ProviderID, func(err error) {
+			failStreamPanic(eventStream, model.ProviderMeta.API, model.ProviderMeta.ProviderID, model.ID, err)
+			eventStream.End()
+		})
 		err := p.runStream(ctx, model, transcript, opts, &output, eventStream)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -204,12 +207,14 @@ func (p *googleInteractionsProvider) Stream(ctx context.Context, transcript Tran
 				Reason: output.StopReason,
 				Error:  &output,
 			})
+			eventStream.End()
 			return
 		}
 		_ = eventStream.Push(DoneEvent{
 			Reason:  output.StopReason,
 			Message: &output,
 		})
+		eventStream.End()
 	}()
 
 	return eventStream, nil

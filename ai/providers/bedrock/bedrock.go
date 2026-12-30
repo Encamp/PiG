@@ -236,7 +236,7 @@ func (p *BedrockProvider) Stream(ctx context.Context, transcript ai.TranscriptCo
 	builder.SetAbort(abort)
 	//portlint:allow asyncorder Pi's stream() starts a detached async IIFE and returns the stream (bedrock-converse-stream.ts:151, :403); the stream owns this goroutine, which sends the request and runs the body pipeline as a turn of the stream's continuation executor (ResponseTurn in streamResponse), the ordering point with the consumer; TestBedrockObservationMatchesPi holds each record's epoch and tick to Pi's
 	go builder.RunResponse(func() error {
-		p.streamResponse(ctx, requestContext, converse, input, hasPreferredStrictTools, buildInput, opts, modelMeta, builder)
+		p.streamResponse(ctx, requestContext, abort, converse, input, hasPreferredStrictTools, buildInput, opts, modelMeta, builder)
 		return nil
 	})
 	return builder.Stream(), nil
@@ -257,9 +257,9 @@ func bedrockStrictToolLimitMessage(err error) (string, bool) {
 }
 
 // streamResponse sends the request and runs the stream loop. A rejection of the request's strict tool limits is sent once more with every strict: "prefer" tool non-strict: Bedrock checks the tool schemas before it starts the stream, so a retry never repeats streamed output. A body the transport can observe is read by the provider as an executor turn; any other body is read by the SDK's event-stream reader.
-func (p *BedrockProvider) streamResponse(ctx, requestContext context.Context, converse func(context.Context, *bedrockruntime.ConverseStreamInput, ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseStreamOutput, error), input *bedrockruntime.ConverseStreamInput, hasPreferredStrictTools bool, buildInput bedrockRequestBuilder, opts ai.StreamOptions, modelMeta *ai.Model, builder *ai.AssistantStreamBuilder) {
+func (p *BedrockProvider) streamResponse(ctx, requestContext context.Context, abort context.CancelFunc, converse func(context.Context, *bedrockruntime.ConverseStreamInput, ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseStreamOutput, error), input *bedrockruntime.ConverseStreamInput, hasPreferredStrictTools bool, buildInput bedrockRequestBuilder, opts ai.StreamOptions, modelMeta *ai.Model, builder *ai.AssistantStreamBuilder) {
 	send := func(input *bedrockruntime.ConverseStreamInput) (*bedrockBodyTap, *bedrockruntime.ConverseStreamOutput, error) {
-		tap := &bedrockBodyTap{}
+		tap := newBedrockBodyTap(builder, abort)
 		resp, err := converse(requestContext, input, tap.option, func(options *bedrockruntime.Options) {
 			if opts.OnResponse != nil {
 				options.APIOptions = append(options.APIOptions, func(stack *smithymiddleware.Stack) error {

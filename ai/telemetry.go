@@ -315,6 +315,9 @@ func (o *modelRequestObservation) metricAttributes(name string, value string) te
 }
 
 func (o *modelRequestObservation) onResult(message *AssistantMessage) {
+	// Release the span even if a telemetry adapter panics.
+	//portlint:allow doubleclose newLazyObservation reports the terminal result once, so onResult and this close run once
+	defer close(o.finished)
 	if message != nil {
 		attributes := telemetry.SpanAttributes{
 			telemetry.Attr("stop", string(message.StopReason)),
@@ -340,6 +343,4 @@ func (o *modelRequestObservation) onResult(message *AssistantMessage) {
 			o.instr.cost.Add(message.Usage.Cost.Total, o.attributes)
 		}
 	}
-	//portlint:allow doubleclose newLazyObservation reports the terminal result once, so onResult and this close run once
-	close(o.finished)
 }

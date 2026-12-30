@@ -118,10 +118,19 @@ type codexTransportFailureReader struct {
 	transport    Transport
 	requestBytes int
 	recorded     bool
+	feederPanic  *atomic.Pointer[error]
 }
 
 func (r *codexTransportFailureReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	if r.feederPanic != nil {
+		if failure := r.feederPanic.Load(); failure != nil {
+			// Only the parser owns the partial message. Publish the recovered panic before
+			// its decoder can turn the closed pipe into a different terminal error.
+			r.builder.failPanic(*failure)
+			return n, *failure
+		}
+	}
 	if failure, ok := errors.AsType[*codexWebSocketTransportFailure](err); ok && !r.recorded && r.ctx.Err() == nil {
 		r.recorded = true
 		AppendAssistantMessageDiagnostic(r.builder.partial, codexTransportFailureDiagnostic(failure.err, r.transport, true, r.requestBytes))
@@ -851,7 +860,7 @@ func (p *openAIResponsesProvider) startCodexWebSocketAttempt(ctx context.Context
 		if messageType == websocket.TextMessage || messageType == websocket.BinaryMessage {
 			// mapCodexEvents observes every event, including one that ends this attempt with a retry. A failing observer is not a transport
 			// failure, so it ends the request without a retry or SSE fallback (openai-codex-responses.ts:749-755, ProviderStreamEventCallbackError).
-			if observeErr := builder.observeCodexFrame(first); observeErr != nil {
+			if observeErr := builder.observeCodexStart(first); observeErr != nil {
 				acquired.release(false)
 				builder.failUnfinished(StopReasonError, observeErr)
 				return builder.stream, nil, nil
@@ -936,88 +945,110 @@ func markCodexWebSocketFinishing(entry *codexWebSocketEntry) {
 // consumeCodexWebSocket feeds the stream from first and the frames after it. A non-nil readErr is the read error of a stream that has started (a leading
 // codex.rate_limits event was yielded): it replaces first, as the error of the next read.
 func (p *openAIResponsesProvider) consumeCodexWebSocket(ctx context.Context, acquired *acquiredCodexWebSocket, first []byte, readErr error, request codexRequest, requestBytes int, grammarProps map[string]string, useCachedContext bool, builder *assistantStreamBuilder, opts StreamOptions) {
+	defer recoverStream(p.cfg.ProviderID, builder.failPanic)
 	reader, writer := io.Pipe()
 	feedDone := make(chan struct{})
 	parseDone := make(chan struct{})
+	stopParser := sync.OnceFunc(func() {
+		close(parseDone)
+		_ = reader.Close()
+	})
+	released := false
+	defer func() {
+		stopParser()
+		if !released {
+			acquired.release(false)
+		}
+		<-feedDone
+	}()
 	// pull carries one token per record the parser asks for. mapCodexEvents observes an event only when processResponsesStream pulls it, after the previous event is
 	// normalized (openai-codex-responses.ts:749-751), so the feeder holds each frame's observation until the parser has finished the frame before it.
 	pull := make(chan struct{}, 1)
+	var feederPanic atomic.Pointer[error]
 	go func() {
+		defer recoverStream(p.cfg.ProviderID, func(err error) { _ = writer.CloseWithError(err) })
 		defer close(feedDone)
 		defer func() { _ = writer.Close() }()
-		stopCancel := context.AfterFunc(ctx, func() {
-			closeCodexWebSocket(acquired.connection, "aborted")
-		})
-		defer stopCancel()
-		message := first
-		// startCodexWebSocketAttempt observed the first frame.
-		observed := true
-		pulled := false
-		for {
-			if !pulled {
-				select {
-				case <-pull:
-					pulled = true
-				case <-parseDone:
-					return
-				}
-			}
-			if readErr != nil {
-				err := readErr
-				if ctx.Err() == nil {
-					recordCodexWebSocketFailure(acquired.sessionID, err)
-					err = &codexWebSocketTransportFailure{err: err}
-				}
+		// Recover inside the cleanup scope so the error is recorded before the pipe closes.
+		func() {
+			defer recoverStream(p.cfg.ProviderID, func(err error) {
+				feederPanic.Store(&err)
 				_ = writer.CloseWithError(err)
-				return
-			}
-			if !observed {
-				if err := builder.observeCodexFrame(message); err != nil {
+			})
+			stopCancel := context.AfterFunc(ctx, func() {
+				closeCodexWebSocket(acquired.connection, "aborted")
+			})
+			defer stopCancel()
+			message := first
+			// startCodexWebSocketAttempt observed the first frame.
+			observed := true
+			pulled := false
+			for {
+				if !pulled {
+					select {
+					case <-pull:
+						pulled = true
+					case <-parseDone:
+						return
+					}
+				}
+				if readErr != nil {
+					err := readErr
+					if ctx.Err() == nil {
+						recordCodexWebSocketFailure(acquired.sessionID, err)
+						err = &codexWebSocketTransportFailure{err: err}
+					}
 					_ = writer.CloseWithError(err)
 					return
 				}
-			}
-			observed = false
-			mapped, mapErr := mapCodexWebSocketEventFrame(message)
-			if mapErr != nil {
-				_ = writer.CloseWithError(mapErr)
-				return
-			}
-			if !mapped.skip {
-				if mapped.terminal {
-					if seam := codexWebSocketTerminalSeam.Load(); seam != nil {
-						(*seam)(acquired.sessionID)
+				if !observed {
+					if err := builder.observeCodexFrame(message); err != nil {
+						_ = writer.CloseWithError(err)
+						return
 					}
-					markCodexWebSocketFinishing(acquired.entry)
-					// The terminal frame ends the request: from here a cancelled context must not close the connection, which release keeps for the session's next request.
-					stopCancel()
 				}
-				if _, err := fmt.Fprintf(writer, "data: %s\n\n", mapped.data); err != nil {
+				observed = false
+				mapped, mapErr := mapCodexWebSocketEventFrame(message)
+				if mapErr != nil {
+					_ = writer.CloseWithError(mapErr)
 					return
 				}
-				pulled = false
-				if mapped.terminal {
+				if !mapped.skip {
+					if mapped.terminal {
+						if seam := codexWebSocketTerminalSeam.Load(); seam != nil {
+							(*seam)(acquired.sessionID)
+						}
+						markCodexWebSocketFinishing(acquired.entry)
+						// The terminal frame ends the request: from here a cancelled context must not close the connection, which release keeps for the session's next request.
+						stopCancel()
+					}
+					if _, err := fmt.Fprintf(writer, "data: %s\n\n", mapped.data); err != nil {
+						return
+					}
+					pulled = false
+					if mapped.terminal {
+						return
+					}
+				}
+				messageType, next, err := readCodexWebSocket(ctx, acquired.connection, optionTimeout(opts.TimeoutMs))
+				if err != nil {
+					if ctx.Err() == nil {
+						recordCodexWebSocketFailure(acquired.sessionID, err)
+						err = &codexWebSocketTransportFailure{err: err}
+					}
+					_ = writer.CloseWithError(err)
 					return
 				}
-			}
-			messageType, next, err := readCodexWebSocket(ctx, acquired.connection, optionTimeout(opts.TimeoutMs))
-			if err != nil {
-				if ctx.Err() == nil {
-					recordCodexWebSocketFailure(acquired.sessionID, err)
-					err = &codexWebSocketTransportFailure{err: err}
+				if messageType != websocket.TextMessage && messageType != websocket.BinaryMessage {
+					_ = writer.CloseWithError(fmt.Errorf("unexpected WebSocket message type %d", messageType))
+					return
 				}
-				_ = writer.CloseWithError(err)
-				return
+				message = next
 			}
-			if messageType != websocket.TextMessage && messageType != websocket.BinaryMessage {
-				_ = writer.CloseWithError(fmt.Errorf("unexpected WebSocket message type %d", messageType))
-				return
-			}
-			message = next
-		}
+		}()
 	}()
 
-	decoder := newSSEDecoder(&codexTransportFailureReader{Reader: reader, ctx: ctx, builder: builder, transport: opts.Transport, requestBytes: requestBytes})
+	decoder := newSSEDecoder(&codexTransportFailureReader{Reader: reader, ctx: ctx, builder: builder, transport: opts.Transport, requestBytes: requestBytes, feederPanic: &feederPanic})
 	decoder.beforeNext = func() {
 		builder.publishPending()
 		select {
@@ -1026,8 +1057,7 @@ func (p *openAIResponsesProvider) consumeCodexWebSocket(ctx context.Context, acq
 		}
 	}
 	p.parseResponses(ctx, decoder, builder, grammarProps)
-	close(parseDone)
-	_ = reader.Close()
+	stopParser()
 	<-feedDone
 	result := builder.stream.Result()
 	keep := result != nil && result.StopReason != StopReasonError && result.StopReason != StopReasonAborted
@@ -1055,6 +1085,7 @@ func (p *openAIResponsesProvider) consumeCodexWebSocket(ctx context.Context, acq
 		}
 	}
 	acquired.release(keep)
+	released = true
 }
 
 func codexWebSocketEventErrorCode(message []byte) string {
@@ -1083,4 +1114,12 @@ func codexWebSocketEventErrorCode(message []byte) string {
 		return event.Response.Error.Code
 	}
 	return ""
+}
+
+// The request owns the socket until the stream goroutine starts. A panic in
+// the first frame or a leading rate-limit frame must take the same release
+// path as an observer error.
+func (builder *assistantStreamBuilder) observeCodexStart(frame []byte) (err error) {
+	defer recoverStream(builder.partial.Provider, func(failure error) { err = failure })
+	return builder.observeCodexFrame(frame)
 }
